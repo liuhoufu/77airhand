@@ -1,0 +1,302 @@
+# 手动触发：Windows + Android 构建
+#
+# 放置位置：仓库的 .github/workflows/build-windows-android.yml
+#
+# 使用方式：Actions → "Build Windows + Android (manual)" → Run workflow
+#   - version：X.Y.Z 或 X.Y.Z-rc.N（不带 v）。会写进各端清单文件，只改检出目录，不提交
+#   - publish：勾选后把两个平台的产物发布成 GitHub Release（客户端自动更新只认 Release）
+#   - prerelease：publish 时标成 Pre-release
+#   - android_abis：留空编全部 ABI；填 arm64-v8a 可编得更快、更小
+#
+# 依赖（与 release.yml 相同，必须在仓库里先配好）：
+#   Variables：AIRHAND_SERVER、AIRHAND_SERVER_FP（Settings → Secrets and variables → Actions → Variables）
+#   Secrets（可选，Android 发布签名）：
+#     ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD
+#   Workflow permissions 需要是 "Read and write"（publish 时创建 Release 用）
+#
+# 说明：
+#   - 版本号只在 CI 的检出目录里生效，仓库里的 tauri.conf.json 等文件不会被改写
+#   - 只构建 Windows 和 Android；产物文件名与 release.yml 一致（Airhand_<版本>_windows-x64-setup.exe、
+#     Airhand_<版本>_android.apk），客户端自动更新按这个文件名查找
+#   - 发布出来的 Release 只含这两个平台，其他平台（macOS/Linux/iOS）的客户端不会更新到这一版
+#   - action 的大版本（checkout@v6 等）与上游 release.yml 保持一致；若报 Unable to resolve action，
+#     换成仓库当前可用的版本（如 checkout@v4、upload-artifact@v4），不影响功能
+#
+# 注意：workflow_dispatch 工作流只有在【默认分支】上存在时，才会出现在 Actions 页面的列表中。
+# 把本文件提交到 main（或你的默认分支）之后再上传到其它分支。
+name: Build Windows + Android (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号：X.Y.Z 或 X.Y.Z-rc.N（不要带 v）"
+        required: true
+        default: "0.4.1"
+      publish:
+        description: "构建完成后创建/更新 GitHub Release"
+        type: boolean
+        default: false
+      prerelease:
+        description: "发布为 Pre-release（仅在 publish 勾选时有效）"
+        type: boolean
+        default: false
+      android_abis:
+        description: "Android ABI（留空=全部；可填 arm64-v8a）"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref_name }}-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  AIRHAND_SERVER: ${{ vars.AIRHAND_SERVER }}
+  AIRHAND_SERVER_FP: ${{ vars.AIRHAND_SERVER_FP }}
+  # 自动更新从这个仓库的 Releases 取新版本（fork 里运行就是 fork 自己）
+  AIRHAND_UPDATE_REPO: ${{ github.repository }}
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # ───────────── 校验输入和变量 ─────────────
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Validate version and variables
+        id: meta
+        env:
+          RAW_VERSION: ${{ inputs.version }}
+        run: |
+          # 用环境变量传进来，避免输入直接拼进脚本
+          version="${RAW_VERSION#v}"
+
+          # 与 .github/scripts/set-version.mjs、release.yml 的规则一致
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "::error::版本号必须是 X.Y.Z 或 X.Y.Z-rc.N（例如 0.4.1、0.4.2-rc.1），收到：${RAW_VERSION}"
+            exit 1
+          fi
+
+          if [ -z "$AIRHAND_SERVER" ]; then
+            echo "::error::仓库变量 AIRHAND_SERVER 未设置（Settings → Secrets and variables → Actions → Variables）"
+            exit 1
+          fi
+
+          # 与客户端编译时的检查相同：64 位十六进制，允许 ':' 和空白
+          fp_digits="$(printf '%s' "$AIRHAND_SERVER_FP" | tr -d ' :\t\r\n')"
+          if [[ ! "$fp_digits" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+            echo "::error::仓库变量 AIRHAND_SERVER_FP 必须是服务器证书的 SHA-256 指纹（64 位十六进制）"
+            exit 1
+          fi
+
+          src="$(node -p 'require("./client/src-tauri/tauri.conf.json").version')"
+          if [ "$src" != "$version" ]; then
+            echo "::warning::源码里的版本是 $src，本次按 $version 构建"
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Airhand $version"
+            echo "- Platforms: Windows x64, Android"
+            echo "- Server: \`$AIRHAND_SERVER\`"
+            echo "- Publish release: \`${{ inputs.publish }}\`"
+            echo "- Updates from: \`$AIRHAND_UPDATE_REPO\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ───────────── Windows ─────────────
+  windows:
+    name: Windows x64
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # OpenH264 的 x86 汇编优化（软件编码回退时用）；装不上只是少了汇编，不影响构建
+      - name: Install NASM
+        run: |
+          if choco install nasm -y --no-progress; then
+            echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          else
+            echo "::warning::NASM 不可用：OpenH264 将不带汇编优化"
+          fi
+
+      - name: Set version
+        run: node .github/scripts/set-version.mjs "$VERSION"
+
+      - name: Build
+        working-directory: client
+        run: |
+          npm ci --no-audit --no-fund
+          npx tauri build
+
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp client/src-tauri/target/release/bundle/nsis/*-setup.exe \
+            "dist/Airhand_${VERSION}_windows-x64-setup.exe"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+  # ───────────── Android ─────────────
+  android:
+    name: Android
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      ANDROID_ABIS: ${{ inputs.android_abis }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Install Android SDK packages
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" > /dev/null
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Set version
+        run: node .github/scripts/set-version.mjs "$VERSION"
+
+      # 没配 keystore 时用一次性的调试密钥签名：能装，但不能覆盖升级旧版本
+      - name: Signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "AIRHAND_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::未设置 ANDROID_KEYSTORE_BASE64：APK 使用一次性调试密钥签名，装不上覆盖旧版本"
+          fi
+
+      - name: Build
+        working-directory: android
+        env:
+          AIRHAND_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          AIRHAND_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          AIRHAND_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        # Kotlin 在 Gradle 进程里编译：CI 只构建一次，不另开守护进程
+        run: |
+          if [ -n "$ANDROID_ABIS" ]; then
+            ./gradlew assembleRelease -Pairhand.abis="$ANDROID_ABIS" \
+              -Pkotlin.compiler.execution.strategy=in-process
+          else
+            ./gradlew assembleRelease -Pkotlin.compiler.execution.strategy=in-process
+          fi
+
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/*.apk "dist/Airhand_${VERSION}_android.apk"
+          rm -f "$RUNNER_TEMP/release.jks"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: dist/*
+          if-no-files-found: error
+
+  # ───────────── 可选：发布 Release ─────────────
+  publish:
+    name: Publish release
+    needs: [prepare, windows, android]
+    if: ${{ inputs.publish }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      PRERELEASE: ${{ inputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Release notes
+        run: |
+          v="$VERSION"
+          url="https://github.com/$GH_REPO/releases/download/$TAG"
+          link() { echo "[$1]($url/$1)"; }
+          cat > notes.md <<EOF
+          ## Downloads
+
+          | Platform | File |
+          |---|---|
+          | Windows 10 / 11 (x64) | $(link "Airhand_${v}_windows-x64-setup.exe") |
+          | Android 7+ (phones, tablets, Android TV / Google TV) | $(link "Airhand_${v}_android.apk") |
+
+          - **Windows**: unsigned build, SmartScreen may warn about an unknown publisher; verify the SHA-256 first
+          - **Android**: signed with the key configured in this repository; if no key is configured the APK uses a throwaway debug key and can't be installed over earlier releases
+          - Checksums: $(link SHA256SUMS.txt)
+          EOF
+          cat notes.md
+
+      # 先建草稿、传完文件再公开；tag 不存在时 gh 会在当前提交上创建
+      - name: Publish
+        run: |
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            pre=()
+            [ "$PRERELEASE" = true ] && pre=(--prerelease)
+            gh release create "$TAG" --draft --title "Airhand $TAG" \
+              --notes-file notes.md --generate-notes "${pre[@]}"
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          if [ "$PRERELEASE" = true ]; then latest=false; else latest=true; fi
+          gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE" --latest="$latest"

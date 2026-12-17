@@ -37,6 +37,11 @@ export const contract = {
       "sid": 3
     },
     {
+      "cmd": "application",
+      "sid": 3,
+      "window": 7
+    },
+    {
       "cmd": "view",
       "sid": 3,
       "streams": [
@@ -56,6 +61,16 @@ export const contract = {
       "sid": 3
     },
     {
+      "cmd": "hostMute",
+      "on": true,
+      "sid": 3
+    },
+    {
+      "cmd": "viewOnly",
+      "on": true,
+      "sid": 3
+    },
+    {
       "cmd": "mic",
       "enabled": true,
       "sid": 3
@@ -63,6 +78,26 @@ export const contract = {
     {
       "cmd": "privacy",
       "on": true,
+      "sid": 3
+    },
+    {
+      "cmd": "extend",
+      "on": true,
+      "sid": 3
+    },
+    {
+      "cmd": "orientExtension",
+      "landscape": false,
+      "sid": 3
+    },
+    {
+      "cmd": "virtualDisplay",
+      "settings": {
+        "follow": true,
+        "height": 2560,
+        "scale": 150,
+        "width": 1600
+      },
       "sid": 3
     },
     {
@@ -87,6 +122,45 @@ export const contract = {
     {
       "cmd": "disconnect",
       "sid": 3
+    },
+    {
+      "cmd": "terminalOpen",
+      "resume": {
+        "offset": 4096,
+        "token": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+      },
+      "sid": 3,
+      "size": {
+        "cols": 120,
+        "rows": 40
+      },
+      "term": 1
+    },
+    {
+      "cmd": "terminalInput",
+      "data": "ls\r",
+      "sid": 3,
+      "term": 1
+    },
+    {
+      "cmd": "terminalResize",
+      "sid": 3,
+      "size": {
+        "cols": 80,
+        "rows": 24
+      },
+      "term": 1
+    },
+    {
+      "cmd": "terminalAck",
+      "offset": 8192,
+      "sid": 3,
+      "term": 1
+    },
+    {
+      "cmd": "terminalClose",
+      "sid": 3,
+      "term": 1
     }
   ],
   "connectOptions": {
@@ -163,6 +237,21 @@ export const contract = {
     {
       "action": "back",
       "type": "system"
+    },
+    {
+      "buttons": 4097,
+      "leftTrigger": 0,
+      "leftX": -32768,
+      "leftY": 32767,
+      "pad": 1,
+      "rightTrigger": 255,
+      "rightX": 0,
+      "rightY": -1,
+      "type": "gamepad"
+    },
+    {
+      "pad": 1,
+      "type": "gamepadRemoved"
     }
   ]
 } satisfies { input: InputEvent[]; commands: Command[]; connectOptions: ConnectOptions };

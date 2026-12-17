@@ -8,12 +8,13 @@
 //! 这个测试检查文件和 Rust 的实现一致；另外两边的测试（`npm test`、`./gradlew testDebugUnitTest`）读同一个文件。
 //! 改了格式之后用 `AIRHAND_UPDATE_FIXTURES=1 cargo test -p airhand-link --test protocol` 重新生成，再让另外两边跟上。
 
-use airhand_link::controller::{Command, ConnectOptions};
+use airhand_link::controller::{Command, ConnectOptions, TerminalResume};
 use airhand_proto::media::{self, AudioHeader, CursorSlot, CursorState, VideoHeader};
 use airhand_proto::session::{
     Codec, CursorShape, CursorVisibility, InputEvent, MouseButton, QualitySettings, StreamView,
     SystemAction, TouchPhase,
 };
+use airhand_proto::terminal::TermSize;
 use serde_json::{Value, json};
 
 fn hex(b: &[u8]) -> String {
@@ -56,6 +57,18 @@ fn inputs() -> Vec<InputEvent> {
         InputEvent::System {
             action: SystemAction::Back,
         },
+        // 手柄的状态：按钮是 XInput 的位（A = 0x1000），Y 轴向上为正
+        InputEvent::Gamepad {
+            pad: 1,
+            buttons: 0x1000 | 0x0001,
+            left_trigger: 0,
+            right_trigger: 255,
+            left_x: -32768,
+            left_y: 32767,
+            right_x: 0,
+            right_y: -1,
+        },
+        InputEvent::GamepadRemoved { pad: 1 },
     ]
 }
 
@@ -68,6 +81,7 @@ fn settings() -> QualitySettings {
         codec: Codec::H265,
         // 不带时不把光标画进画面（Android 不带）
         draw_cursor: false,
+        video_paused: false,
     }
 }
 
@@ -96,6 +110,13 @@ fn commands() -> Vec<(Value, Command)> {
             json!({ "cmd": "display", "sid": 3, "index": 1 }),
             Command::Display { sid: 3, index: 1 },
         ),
+        (
+            json!({ "cmd": "application", "sid": 3, "window": 7 }),
+            Command::Application {
+                sid: 3,
+                window: Some(7),
+            },
+        ),
         // 多屏同时显示：第 i 项是第 i 路画面（Android 只看一个显示器，不用它）
         (
             json!({ "cmd": "view", "sid": 3, "streams": [{ "display": 1, "maxShort": 720 }, { "display": 0, "maxShort": 0 }] }),
@@ -118,6 +139,14 @@ fn commands() -> Vec<(Value, Command)> {
             },
         ),
         (
+            json!({ "cmd": "hostMute", "sid": 3, "on": true }),
+            Command::HostMute { sid: 3, on: true },
+        ),
+        (
+            json!({ "cmd": "viewOnly", "sid": 3, "on": true }),
+            Command::ViewOnly { sid: 3, on: true },
+        ),
+        (
             json!({ "cmd": "mic", "sid": 3, "enabled": true }),
             Command::Mic {
                 sid: 3,
@@ -128,6 +157,29 @@ fn commands() -> Vec<(Value, Command)> {
         (
             json!({ "cmd": "privacy", "sid": 3, "on": true }),
             Command::Privacy { sid: 3, on: true },
+        ),
+        (
+            json!({ "cmd": "extend", "sid": 3, "on": true }),
+            Command::Extend { sid: 3, on: true },
+        ),
+        (
+            json!({ "cmd": "orientExtension", "sid": 3, "landscape": false }),
+            Command::OrientExtension {
+                sid: 3,
+                landscape: false,
+            },
+        ),
+        (
+            json!({ "cmd": "virtualDisplay", "sid": 3, "settings": { "width": 1600, "height": 2560, "scale": 150, "follow": true } }),
+            Command::VirtualDisplay {
+                sid: 3,
+                settings: airhand_proto::session::VirtualDisplaySettings {
+                    width: 1600,
+                    height: 2560,
+                    scale: 150,
+                    follow: true,
+                },
+            },
         ),
         (
             json!({ "cmd": "clipboard", "sid": 3, "text": "hi" }),
@@ -159,6 +211,51 @@ fn commands() -> Vec<(Value, Command)> {
             json!({ "cmd": "disconnect", "sid": 3 }),
             Command::Disconnect { sid: 3 },
         ),
+        // 远程终端（终端会话里；手机还没有终端的界面）。接回断线前的终端时带着凭证和收到了哪里
+        (
+            json!({ "cmd": "terminalOpen", "sid": 3, "term": 1, "size": { "cols": 120, "rows": 40 },
+                    "resume": { "token": "0f".repeat(16), "offset": 4096 } }),
+            Command::TerminalOpen {
+                sid: 3,
+                term: 1,
+                size: TermSize {
+                    cols: 120,
+                    rows: 40,
+                },
+                resume: Some(TerminalResume {
+                    token: "0f".repeat(16),
+                    offset: 4096,
+                }),
+            },
+        ),
+        (
+            json!({ "cmd": "terminalInput", "sid": 3, "term": 1, "data": "ls\r" }),
+            Command::TerminalInput {
+                sid: 3,
+                term: 1,
+                data: "ls\r".into(),
+            },
+        ),
+        (
+            json!({ "cmd": "terminalResize", "sid": 3, "term": 1, "size": { "cols": 80, "rows": 24 } }),
+            Command::TerminalResize {
+                sid: 3,
+                term: 1,
+                size: TermSize { cols: 80, rows: 24 },
+            },
+        ),
+        (
+            json!({ "cmd": "terminalAck", "sid": 3, "term": 1, "offset": 8192 }),
+            Command::TerminalAck {
+                sid: 3,
+                term: 1,
+                offset: 8192,
+            },
+        ),
+        (
+            json!({ "cmd": "terminalClose", "sid": 3, "term": 1 }),
+            Command::TerminalClose { sid: 3, term: 1 },
+        ),
     ]
 }
 
@@ -175,6 +272,7 @@ fn connect_options() -> (Value, ConnectOptions) {
             "privacy": true
         }),
         ConnectOptions {
+            route: Default::default(),
             resume: Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
             host_key: Some("ab".repeat(32)),
             pairing: Some("482913".into()),
@@ -182,6 +280,10 @@ fn connect_options() -> (Value, ConnectOptions) {
             audio: true,
             view: Vec::new(),
             privacy: true,
+            terminal: false,
+            application: false,
+            view_only: false,
+            extension: None,
         },
     )
 }
@@ -384,6 +486,18 @@ fn json_shapes_roundtrip() {
         assert_eq!(parsed, cmd);
         assert_eq!(parsed.sid(), 3);
     }
+    // 同一个临时开关可经初始握手或实时画质命令传递，不要求客户端额外提供 drawCursor。
+    let paused = json!({"fps":5, "bitrateKbps":417, "maxShort":0, "adaptive":true, "codec":"h265", "videoPaused":true});
+    let opts: ConnectOptions = serde_json::from_value(json!({"settings":paused})).unwrap();
+    assert!(opts.settings.video_paused);
+    assert_eq!(
+        serde_json::from_value::<Command>(json!({"cmd":"settings", "sid":3, "settings":paused}))
+            .unwrap(),
+        Command::Settings {
+            sid: 3,
+            settings: opts.settings
+        }
+    );
     // 认不出的命令是错误（界面会收到 failed）
     assert!(serde_json::from_value::<Command>(json!({ "cmd": "nope", "sid": 1 })).is_err());
     let (json, opts) = connect_options();
@@ -391,6 +505,18 @@ fn json_shapes_roundtrip() {
         serde_json::from_value::<ConnectOptions>(json).unwrap(),
         opts
     );
+    assert!(
+        serde_json::from_value::<ConnectOptions>(json!({"viewOnly":true}))
+            .unwrap()
+            .view_only
+    );
+    let ext = serde_json::from_value::<ConnectOptions>(
+        json!({"extension": {"width": 1080, "height": 2400}}),
+    )
+    .unwrap();
+    let size = ext.extension.unwrap();
+    assert_eq!((size.width, size.height), (1080, 2400));
+    assert!(!ext.view_only && !ext.terminal && !ext.application);
     // 都可以不带（第一次连、默认画质、不要声音）
     assert_eq!(
         serde_json::from_value::<ConnectOptions>(json!({})).unwrap(),

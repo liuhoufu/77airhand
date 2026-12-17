@@ -29,6 +29,15 @@ final class AppModel {
             DispatchQueue.main.async { [self] in SessionPresenter.sync(self) }
         }
     }
+    /// 每台电脑独立的终端连接；terminal 是当前选择的电脑。
+    private(set) var terminals: [TerminalSession] = []
+    private(set) var terminal: TerminalSession?
+    /// 远程终端全屏显示着（和 showingSession 一样在这里推出 / 收回）
+    var showingTerminal = false {
+        didSet { DispatchQueue.main.async { [self] in TerminalPresenter.sync(self) } }
+    }
+    /// 首页正在开终端的控制码（按钮上转圈）
+    var connectingTerminalCode: String?
     /// 首页正在连接的控制码（按钮上转圈），以及连接失败的原因
     var connectingCode: String?
     var connectError: String?
@@ -44,7 +53,11 @@ final class AppModel {
     struct PairingRequest: Identifiable {
         var code: String
         var problem: Problem
-        var id: String { code + problem.kind }
+        /// 是在开终端（输入配对码之后接着开终端）
+        var terminal = false
+        var viewOnly = false
+        var extensionSize: ExtensionResolution? = nil
+        var id: String { code + problem.kind + (terminal ? "/terminal" : viewOnly ? "/viewOnly" : extensionSize != nil ? "/extension" : "") }
     }
 
     struct Toast: Equatable, Identifiable {
@@ -101,9 +114,11 @@ final class AppModel {
     // ───────────────────────────── 远程会话 ─────────────────────────────
 
     /// 连接一台设备（首页输入的控制码、我的设备、配对码对话框）。连接过程留在首页，连上了才进入远程画面
-    func connect(code: String, pairing: String? = nil, forgetKey: Bool = false) {
+    func connect(code: String, pairing: String? = nil, forgetKey: Bool = false, viewOnly: Bool? = nil,
+                 extensionSize: ExtensionResolution? = nil) {
+        let only = extensionSize == nil && (viewOnly ?? settings.preferViewOnly)
         if let s = session {
-            if s.code == code, pairing == nil, s.phase.isActive {
+            if s.code == code, s.requestedViewOnly == only, s.extensionSize == extensionSize, pairing == nil, s.phase.isActive {
                 if s.phase == .live { showingSession = true }
                 return
             }
@@ -112,7 +127,7 @@ final class AppModel {
         }
         let saved = devices.get(code)
         let s = RemoteSession(app: self, code: code, resume: saved?.resume.isEmpty == false ? saved?.resume : nil,
-                              hostKey: forgetKey ? nil : saved?.hostKey, pairing: pairing)
+                              hostKey: forgetKey ? nil : saved?.hostKey, pairing: pairing, viewOnly: only, extensionSize: extensionSize)
         session = s
         connectingCode = code
         connectError = nil
@@ -136,7 +151,7 @@ final class AppModel {
             session = nil
             showingSession = false
             if p.needsPairing {
-                pairingFor = PairingRequest(code: s.code, problem: p)
+                pairingFor = PairingRequest(code: s.code, problem: p, viewOnly: s.requestedViewOnly, extensionSize: s.extensionSize)
             } else {
                 connectError = Messages.problem(p)
             }
@@ -158,6 +173,75 @@ final class AppModel {
         session = nil
         showingSession = false
         connectingCode = nil
+    }
+
+    // ───────────────────────────── 远程终端 ─────────────────────────────
+
+    func showTerminal(_ t: TerminalSession) {
+        guard terminals.contains(where: { $0 === t }) else { return }
+        terminal = t
+        t.presented = true
+        showingTerminal = true
+    }
+
+    func openTerminal(code: String, pairing: String? = nil) {
+        if let t = terminals.first(where: { $0.code == code }) {
+            if pairing == nil, t.phase.isActive {
+                if t.phase == .live || t.presented { showTerminal(t) }
+                return
+            }
+            closeTerminal(t)
+        }
+        let s = TerminalSession(app: self, code: code, pairing: pairing)
+        terminals.append(s)
+        terminal = s
+        connectingTerminalCode = code
+        connectError = nil
+        s.onPhase = { [weak self, weak s] phase in
+            guard let self, let s, self.terminals.contains(where: { $0 === s }) else { return }
+            self.onTerminalPhase(s, phase)
+        }
+        s.start()
+    }
+
+    private func onTerminalPhase(_ s: TerminalSession, _ phase: RemoteSession.Phase) {
+        switch phase {
+        case .live:
+            if connectingTerminalCode == s.code { connectingTerminalCode = nil }
+            if terminal === s, !s.presented { showTerminal(s) }
+        case .waitingHost:
+            if connectingTerminalCode == s.code { connectingTerminalCode = nil }
+        case .failed(let p):
+            closeTerminal(s)
+            if p.needsPairing {
+                pairingFor = PairingRequest(code: s.code, problem: p, terminal: true)
+            } else {
+                connectError = Messages.problem(p)
+            }
+        case .ended(let p):
+            if !showingTerminal || terminal !== s {
+                closeTerminal(s)
+                connectError = Messages.problem(p)
+            }
+        case .closed:
+            closeTerminal(s)
+        default: break
+        }
+    }
+
+    /// 结束这台电脑上的所有标签，不影响其它电脑。
+    func closeTerminal(_ t: TerminalSession) {
+        terminals.removeAll { $0 === t }
+        t.close()
+        if terminal === t {
+            terminal = nil
+            showingTerminal = false
+        }
+        if connectingTerminalCode == t.code { connectingTerminalCode = nil }
+    }
+
+    func closeTerminals() {
+        for t in terminals { closeTerminal(t) }
     }
 
     /// 链接：`airhand://connect/123456?pairing=654321`（分享控制码时可以发这样的链接，点一下就连）

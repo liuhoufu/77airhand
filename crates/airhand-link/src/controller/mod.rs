@@ -45,7 +45,7 @@
 //! # 直连
 //!
 //! 会话开始之后被控端发来候选地址，控制端从连服务器的那个 endpoint 连过去（见 [`crate::direct`]）。
-//! 连上了对界面没有什么不同，只是更快；画面从直连来的时候 [`SessionEvent::Stats`] 的 `direct` 是 true。
+//! 直连接上不等于媒体走直连；只有被控端把画面、声音换过去时 [`SessionEvent::Stats`] 的 `direct` 才是 true。
 //!
 //! # 麦克风
 //!
@@ -53,11 +53,26 @@
 //! 界面打开麦克风（[`Command::Mic`]）之后自己采集、编码，把打好的声音包交给 [`ControllerService::mic`]：
 //! 这里带上之前几包的副本、加密，发成声音数据报（走画面来的那条路）。界面不知道有冗余、有几条路。
 //!
+//! # 手柄
+//!
+//! 被控端用 [`SessionEvent::Gamepad`] 说明它能不能接手柄（见 `airhand_proto::session` 的"手柄"），能接时界面把本机
+//! 手柄的状态当作输入发过去（`{"type":"gamepad","pad":0,...}`、拔掉时 `gamepadRemoved`，和键盘鼠标在同一个
+//! [`Command::Input`] 里），游戏让手柄震动时收到 [`SessionEvent::Rumble`]。同一个手柄只有摇杆、扳机变了的相邻几个状态
+//! 在排队时合并；不在原位的手柄每隔一会儿再发一次，丢掉排着的输入时补上每个手柄现在的样子：被控端放回原位之后
+//! 按着不动的不会一直是松开的（见 [`queue`]）。
+//!
 //! # 防窥模式
 //!
 //! 被控端用 [`SessionEvent::Privacy`] 说明它能不能开、开着没有（见 `airhand_proto::session` 的"防窥模式"），
 //! 界面用 [`Command::Privacy`] 打开、关闭。断线重连时界面在连接选项里带上它（[`ConnectOptions::privacy`]）：
 //! 被控端一开始就保持着，本机屏幕不会在重连的间隙露出来。
+//!
+//! # 远程终端
+//!
+//! 连接选项里带上 [`ConnectOptions::terminal`] 是终端会话（见 `airhand_proto::terminal`）：对方不传画面，界面用
+//! [`Command::TerminalOpen`] 开终端，输入是 [`Command::TerminalInput`]，输出是 [`SessionEvent::TerminalOutput`]（解好的文字）。
+//! 界面显示了多少就用 [`Command::TerminalAck`] 确认多少：对方发出去、没确认的输出有上限，界面处理不过来时不会在中间越积越多。
+//! 会话断了照常重连，带着 [`SessionEvent::TerminalOpened`] 给的 `token` 和收到了哪里再开，就接回原来的终端。
 
 mod cursor;
 mod link;
@@ -78,12 +93,16 @@ use crate::tasks::OwnedTask;
 use crate::wire::{read_msg, write_msg};
 use airhand_proto::files::FileMsg;
 use airhand_proto::framing;
-use airhand_proto::handshake::SEAL_OVERHEAD;
+use airhand_proto::handshake::{
+    ControllerIntro, DeviceAction, PublicKey, RoutePolicy, SEAL_OVERHEAD, SessionMode,
+};
 use airhand_proto::media;
 use airhand_proto::session::{
-    ControllerMsg, InputEvent, MAX_CLIPBOARD_TEXT, QualitySettings, StreamView,
+    ControllerMsg, DeviceActionStatus, HostMsg, InputEvent, MAX_CLIPBOARD_TEXT, QualitySettings,
+    StreamView, VirtualDisplaySettings,
 };
 use airhand_proto::signal::{ClientMsg, ResumeToken, ServerMsg, SessionGrant, connect_outcome};
+use airhand_proto::terminal::{MAX_INPUT, Resume, TermRequest, TermSize};
 use airhand_proto::{MAX_SIGNAL_MSG, Role};
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
@@ -98,7 +117,7 @@ use crate::net::{self, LinkConfig, Reconnect, Report};
 use crate::{Problem, ServerState};
 pub use link::{Established, establish};
 pub use receiver::{FromHost, HostReceiver};
-pub use session::{NoticeView, SessionEvent, SessionUi, UiClosed};
+pub use session::{AvailableTerminal, NoticeView, SessionEvent, SessionUi, UiClosed};
 
 /// 桌面版检查本机剪贴板变化的间隔
 pub const CLIPBOARD_POLL: Duration = Duration::from_millis(300);
@@ -138,12 +157,20 @@ impl crate::files::Peer for ControllerPeer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Clip {
     Text(String),
+    /// 图片本身：多个会话共用一次后台 PNG 编码与像素哈希（哈希只用来抑制本机回声，不发给对方）。
+    Image {
+        png: Bytes,
+        pixel_hash: u64,
+    },
     /// 复制了文件（用户选中的那几个路径，见 [`crate::files`]）
     Files(Vec<std::path::PathBuf>),
 }
 
 /// 本机剪贴板的双向同步（桌面版；实现见客户端的 `clipboard.rs`）。
 pub trait ClipboardSync: Send + 'static {
+    /// 切换观看权限时丢掉上一次同步状态，恢复后只转发新复制的内容。
+    fn reset(&mut self);
+
     /// 每隔 [`CLIPBOARD_POLL`] 调用一次，只取已完成的读取结果；不得执行或等待系统剪贴板 IO。
     fn poll(&mut self) -> Option<Clip>;
     /// 写入被控端复制的文本
@@ -194,6 +221,11 @@ pub enum Command {
         #[serde(default)]
         stream: u8,
     },
+    /// 应用会话：选择一个窗口，或停止采集并刷新列表。
+    Application {
+        sid: u32,
+        window: Option<u32>,
+    },
     /// 只看被控端的第 `index` 个显示器（这一路画面的大小只看画质设置）
     Display {
         sid: u32,
@@ -205,10 +237,19 @@ pub enum Command {
         sid: u32,
         streams: Vec<StreamView>,
     },
-    /// 开启 / 关闭被控端的声音
+    /// 开启 / 关闭声音传输
     Audio {
         sid: u32,
         enabled: bool,
+    },
+    /// 只静音被控端的默认输出，和本机要不要播放声音无关
+    HostMute {
+        sid: u32,
+        on: bool,
+    },
+    ViewOnly {
+        sid: u32,
+        on: bool,
     },
     /// 打开 / 关闭本机的麦克风（见模块说明的"麦克风"）：打开之后界面把声音包交给 [`ControllerService::mic`]。
     /// 被控端不支持时什么也不做
@@ -220,6 +261,19 @@ pub enum Command {
     Privacy {
         sid: u32,
         on: bool,
+    },
+    /// 兼容旧控制台的桌面内开关。独立扩展屏用 [`ConnectOptions::extension`]。
+    Extend {
+        sid: u32,
+        on: bool,
+    },
+    OrientExtension {
+        sid: u32,
+        landscape: bool,
+    },
+    VirtualDisplay {
+        sid: u32,
+        settings: VirtualDisplaySettings,
     },
     /// 把界面复制的文本发给被控端（网页版、Android：剪贴板由界面自己读）。走大块通道，网络慢、
     /// 前面还排着好几次没发完时丢掉这一次
@@ -248,7 +302,51 @@ pub enum Command {
     Disconnect {
         sid: u32,
     },
+    /// 远程终端（见模块说明的"远程终端"）：开第 `term` 个终端（编号由界面分配，一个会话里不重复；不叫 `id`：
+    /// 控制台的命令里 `id` 是请求的编号）。带着 `resume` 是接回断线前的那个
+    TerminalOpen {
+        sid: u32,
+        term: u32,
+        size: TermSize,
+        #[serde(default)]
+        resume: Option<TerminalResume>,
+    },
+    /// 终端的输入（键盘、粘贴），长的分几条发（最多 [`MAX_TERMINAL_INPUT`] 字节）
+    TerminalInput {
+        sid: u32,
+        term: u32,
+        data: String,
+    },
+    /// 终端的大小变了
+    TerminalResize {
+        sid: u32,
+        term: u32,
+        size: TermSize,
+    },
+    /// 界面显示了到 `offset` 为止的输出（累积：`TerminalOpened` 的 `offset` 加上之后每条输出的 `bytes`）
+    TerminalAck {
+        sid: u32,
+        term: u32,
+        offset: u64,
+    },
+    /// 关掉终端（结束里面的程序）
+    TerminalClose {
+        sid: u32,
+        term: u32,
+    },
 }
+
+/// 接回断线前的终端（[`Command::TerminalOpen`]）：`token` 是 [`SessionEvent::TerminalOpened`] 给的，
+/// `offset` 是界面收到了哪里
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalResume {
+    pub token: String,
+    pub offset: u64,
+}
+
+/// 一次 [`Command::TerminalInput`] 最多这么多字节（粘贴太大的不发）
+pub const MAX_TERMINAL_INPUT: usize = 1 << 20;
 
 impl Command {
     /// 这个命令针对的会话
@@ -258,15 +356,26 @@ impl Command {
             | Command::Settings { sid, .. }
             | Command::Keyframe { sid, .. }
             | Command::Display { sid, .. }
+            | Command::Application { sid, .. }
             | Command::View { sid, .. }
             | Command::Audio { sid, .. }
+            | Command::HostMute { sid, .. }
+            | Command::ViewOnly { sid, .. }
             | Command::Mic { sid, .. }
             | Command::Privacy { sid, .. }
+            | Command::Extend { sid, .. }
+            | Command::OrientExtension { sid, .. }
+            | Command::VirtualDisplay { sid, .. }
             | Command::Clipboard { sid, .. }
             | Command::ClipboardSync { sid, .. }
             | Command::ClipboardCleared { sid }
             | Command::Ack { sid, .. }
-            | Command::Disconnect { sid } => *sid,
+            | Command::Disconnect { sid }
+            | Command::TerminalOpen { sid, .. }
+            | Command::TerminalInput { sid, .. }
+            | Command::TerminalResize { sid, .. }
+            | Command::TerminalAck { sid, .. }
+            | Command::TerminalClose { sid, .. } => *sid,
         }
     }
 }
@@ -279,6 +388,9 @@ type Pending = Arc<Mutex<HashMap<u32, oneshot::Sender<Result<SessionGrant, Probl
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectOptions {
+    /// 本次连接的选路偏好。控制端和被控端都在收集候选之前检查仅中转。
+    #[serde(default)]
+    pub route: RoutePolicy,
     /// 重连凭证：之前连上这个控制码时得到的（[`SessionInfo::resume`]），第一次连接时为 `None`
     #[serde(default)]
     pub resume: Option<ResumeToken>,
@@ -300,6 +412,17 @@ pub struct ConnectOptions {
     /// 开始时要不要防窥模式（见模块说明的"防窥模式"）：重连时带上界面现在的开关
     #[serde(default)]
     pub privacy: bool,
+    /// 终端会话（见模块说明的"远程终端"）：不要画面和声音，只开终端
+    #[serde(default)]
+    pub terminal: bool,
+    #[serde(default)]
+    pub application: bool,
+    /// 以仅观看开始桌面会话。
+    #[serde(default)]
+    pub view_only: bool,
+    /// 独立扩展屏会话；首次连接和重连都在握手中传入像素尺寸。
+    #[serde(default)]
+    pub extension: Option<airhand_proto::handshake::ExtensionResolution>,
 }
 
 #[derive(Clone)]
@@ -307,6 +430,7 @@ struct Live {
     conn: Connection,
     /// 连服务器的 endpoint：直连也从它发起（同一个 socket，见 [`crate::direct`]）
     endpoint: Endpoint,
+    punch: direct::Punch,
     /// 被控端的通道、数据报按会话交给会话
     router: Arc<Router>,
     tx: mpsc::Sender<ClientMsg>,
@@ -317,6 +441,7 @@ struct Live {
 
 struct SessionHandle {
     tx: queue::Sender,
+    terminal: bool,
     /// 大块通道（剪贴板）：编码好的消息
     bulk: mpsc::Sender<Bytes>,
     task: AbortHandle,
@@ -420,23 +545,91 @@ impl ControllerService {
         };
         // 端到端握手的第一条消息随请求一起发给服务器，它转给被控端（见模块说明的"端到端加密"）。
         // 开始时的画质和声音在介绍里：被控端一开始就按它建编码器，不用先按默认设置建一个再重建
-        let intro = secure::controller_intro(
+        let mut intro = secure::controller_intro(
             &self.inner.cfg.name,
             &self.inner.cfg.os,
             opts.settings,
             opts.audio,
             opts.view,
-            opts.privacy,
+            opts.privacy && !opts.view_only && opts.extension.is_none(),
         );
+        intro.route = (opts.route != RoutePolicy::Auto).then_some(opts.route);
+        intro.mode = match (
+            opts.terminal,
+            opts.application,
+            opts.view_only,
+            opts.extension,
+        ) {
+            (false, false, false, None) => SessionMode::Desktop,
+            (true, false, false, None) => SessionMode::Terminal,
+            (false, true, false, None) => SessionMode::Application,
+            (false, false, true, None) => SessionMode::ViewOnly,
+            (false, false, false, Some(size)) => {
+                if !size.valid() {
+                    return Err(Problem::failed("invalid extension resolution"));
+                }
+                SessionMode::Extension(size)
+            }
+            _ => return Err(Problem::failed("conflicting session modes")),
+        };
+        let (live, grant, link) = self
+            .open_link(code, host_key, pairing.as_deref(), opts.resume, &intro)
+            .await?;
+        self.start_session(
+            code, live, grant, link, ui, frontend, intro.mode, opts.route,
+        )
+    }
+
+    /// 只连已配对的设备一次。不建可重连的会话，不接入剪贴板；断线时不能推断成功，也不能重发。
+    pub async fn device_action(
+        &self,
+        code: &str,
+        host_key: &str,
+        resume: Option<ResumeToken>,
+        action: DeviceAction,
+    ) -> Result<DeviceActionStatus, Problem> {
+        let code = airhand_proto::parse_code(code).ok_or(Problem::InvalidCode)?;
+        let key = secure::unhex32(host_key).ok_or(Problem::PairingRequired)?;
+        let mut intro = secure::controller_intro(
+            &self.inner.cfg.name,
+            &self.inner.cfg.os,
+            QualitySettings::default(),
+            false,
+            Vec::new(),
+            false,
+        );
+        intro.mode = SessionMode::DeviceAction(action);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (_, _, mut link) = self
+                .open_link(code, Some(key), None, resume, &intro)
+                .await?;
+            match link.receiver.recv().await {
+                Ok(FromHost::Control(HostMsg::DeviceAction(status))) => Ok(status),
+                Ok(FromHost::Control(HostMsg::Bye(reason))) => Err(reason.into()),
+                _ => Err(Problem::HostEnded),
+            }
+        })
+        .await
+        .unwrap_or(Err(Problem::HostUnresponsive))
+    }
+
+    /// 普通会话和一次性设备操作使用相同的中转授权、公钥校验和端到端握手。
+    async fn open_link(
+        &self,
+        code: u32,
+        host_key: Option<PublicKey>,
+        pairing: Option<&str>,
+        resume: Option<ResumeToken>,
+        intro: &ControllerIntro,
+    ) -> Result<(Live, SessionGrant, Established), Problem> {
         let (initiator, init) = secure::initiate(InitiatorParams {
             code,
             me: &self.inner.identity,
             host_key,
-            pairing: pairing.as_deref(),
-            intro: &intro,
+            pairing,
+            intro,
         })
         .map_err(Problem::failed)?;
-        let resume = opts.resume;
         let live = self
             .inner
             .live
@@ -483,6 +676,21 @@ impl ControllerService {
         let link = establish(&live.router, &live.conn, grant.session_id, initiator)
             .await
             .map_err(|e| Problem::from_error(e, Problem::failed))?;
+        Ok((live, grant, link))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_session(
+        &self,
+        code: u32,
+        live: Live,
+        grant: SessionGrant,
+        link: Established,
+        ui: Arc<dyn SessionUi>,
+        frontend: Frontend,
+        session_mode: SessionMode,
+        policy: RoutePolicy,
+    ) -> Result<SessionInfo, Problem> {
         let (peer, safety) = (link.peer, link.safety.clone());
         let arrivals = Arc::new(Mutex::new(session::arrivals()));
 
@@ -503,14 +711,21 @@ impl ControllerService {
             ControllerPeer(Mutex::new(Some((tx.clone(), bulk_tx.clone())))),
             file_streams,
         );
+        let terminal = session_mode == SessionMode::Terminal;
+        let view_only = session_mode == SessionMode::ViewOnly;
+        tx.set_view_only(view_only);
+        files.set_paused(view_only);
         let remote: Arc<Mutex<Option<RemoteOffer>>> = Arc::default();
         // Ping、画面确认：控制数据报，中转上发、直连通着时直连上也发
         let feedback = Arc::new(session::Feedback::new(link.datagrams));
         // 直连：等被控端发来候选地址
         let (offers_tx, offers) = mpsc::channel(4);
         let answer = tx.clone();
+        let diagnostics = direct::controller::Diagnostics::new(policy);
         let direct = direct::controller::run(direct::controller::Session {
+            diagnostics: diagnostics.clone(),
             endpoint: live.endpoint.clone(),
+            punch: live.punch.clone(),
             session_id: grant.session_id,
             observed: grant.observed,
             paths: link.paths.clone(),
@@ -542,6 +757,7 @@ impl ControllerService {
             feedback: feedback.clone(),
             paths: link.paths,
             direct: session::Direct {
+                diagnostics,
                 offers: offers_tx,
                 task: Box::pin(direct),
             },
@@ -565,6 +781,7 @@ impl ControllerService {
             sid,
             SessionHandle {
                 tx,
+                terminal,
                 bulk: bulk_tx,
                 task: handle.abort_handle(),
                 clipboard,
@@ -611,12 +828,34 @@ impl ControllerService {
                 return s.tx.send(ControllerMsg::RequestKeyframe { after, stream });
             }
             Command::Display { sid, index } => (sid, ControllerMsg::SelectDisplay { index }),
+            Command::Application { sid, window } => {
+                (sid, ControllerMsg::Application { id: window })
+            }
             Command::View { sid, mut streams } => {
                 streams.truncate(airhand_proto::MAX_STREAMS as usize);
                 (sid, ControllerMsg::View { streams })
             }
             Command::Audio { sid, enabled } => (sid, ControllerMsg::Audio { enabled }),
+            Command::HostMute { sid, on } => (sid, ControllerMsg::HostMute { on }),
+            Command::ViewOnly { sid, on } => {
+                let sessions = self.inner.sessions.lock().unwrap();
+                let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+                // 切入立即停止，切出必须等被控端确认。
+                if on {
+                    s.tx.set_view_only(true);
+                    s.files.set_paused(true);
+                    s.mic.on.store(false, Ordering::Relaxed);
+                }
+                return s.tx.send(ControllerMsg::ViewOnly { on });
+            }
             Command::Privacy { sid, on } => (sid, ControllerMsg::Privacy { on }),
+            Command::Extend { sid, on } => (sid, ControllerMsg::Extend { on }),
+            Command::OrientExtension { sid, landscape } => {
+                (sid, ControllerMsg::OrientExtension { landscape })
+            }
+            Command::VirtualDisplay { sid, settings } => {
+                (sid, ControllerMsg::VirtualDisplay(settings))
+            }
             Command::Mic { sid, enabled } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
@@ -626,6 +865,9 @@ impl ControllerService {
             Command::Clipboard { sid, text } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+                if s.tx.view_only() {
+                    return Ok(());
+                }
                 // 文字取代之前公告的文件
                 s.files.withdraw();
                 send_clipboard(&s.bulk, text);
@@ -637,6 +879,10 @@ impl ControllerService {
                 // 网页版、Android 没有这个开关：剪贴板由界面自己决定发不发
                 if let Some(c) = &s.clipboard {
                     c.store(enabled, Ordering::Relaxed);
+                    if !enabled {
+                        // 不让正在取回的图片在关闭同步之后才写进本机剪贴板。
+                        s.files.remote_cleared();
+                    }
                 }
                 return Ok(());
             }
@@ -651,6 +897,53 @@ impl ControllerService {
                 self.disconnect(sid);
                 return Ok(());
             }
+            Command::TerminalOpen {
+                sid,
+                term: id,
+                size,
+                resume,
+            } => {
+                let resume = match resume {
+                    None => None,
+                    Some(r) => Some(Resume {
+                        token: secure::unhex(&r.token)
+                            .ok_or_else(|| Problem::failed("invalid terminal token"))?,
+                        offset: r.offset,
+                    }),
+                };
+                let size = size.sanitized();
+                (sid, terminal(TermRequest::Open { id, size, resume }))
+            }
+            Command::TerminalInput {
+                sid,
+                term: id,
+                data,
+            } => {
+                if data.len() > MAX_TERMINAL_INPUT {
+                    return Err(Problem::failed("the terminal input is too large"));
+                }
+                let sessions = self.inner.sessions.lock().unwrap();
+                let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+                for chunk in data.as_bytes().chunks(MAX_INPUT) {
+                    let data = chunk.to_vec();
+                    s.tx.send(terminal(TermRequest::Input { id, data }))?;
+                }
+                return Ok(());
+            }
+            Command::TerminalResize {
+                sid,
+                term: id,
+                size,
+            } => {
+                let size = size.sanitized();
+                (sid, terminal(TermRequest::Resize { id, size }))
+            }
+            Command::TerminalAck {
+                sid,
+                term: id,
+                offset,
+            } => (sid, terminal(TermRequest::Ack { id, offset })),
+            Command::TerminalClose { sid, term: id } => (sid, terminal(TermRequest::Close { id })),
         };
         self.send(msg.0, msg.1)
     }
@@ -752,7 +1045,7 @@ impl ControllerService {
     pub fn mic(&self, sid: u32, packet: Bytes) -> Result<(), Problem> {
         let sessions = self.inner.sessions.lock().unwrap();
         let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
-        if !s.mic.on.load(Ordering::Relaxed) {
+        if s.tx.view_only() || !s.mic.on.load(Ordering::Relaxed) {
             return Ok(());
         }
         if packet.len() > media::MAX_AUDIO_PACKET || media::AudioHeader::decode(&packet).is_none() {
@@ -772,8 +1065,13 @@ impl ControllerService {
     /// 断开会话（[`Command::Disconnect`]）
     pub fn disconnect(&self, sid: u32) {
         if let Some(s) = self.inner.sessions.lock().unwrap().remove(&sid) {
-            let _ = s.tx.send(queue::input(vec![InputEvent::ReleaseAll]));
-            // 给写任务一点时间把"释放按键"发出去
+            // 关掉终端标签后马上再开，不必等旧连接超时才能看到它。意外断线由被控端的 Drop 兜底。
+            let _ = s.tx.send(if s.terminal {
+                terminal(TermRequest::DetachAll)
+            } else {
+                queue::input(vec![InputEvent::ReleaseAll])
+            });
+            // 给写任务一点时间把最后的请求发出去
             let task = s.task;
             self.inner.rt.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -792,6 +1090,11 @@ fn send_clipboard(bulk: &mpsc::Sender<Bytes>, text: String) {
     if let Err(mpsc::error::TrySendError::Full(_)) = bulk.try_send(Bytes::from(msg)) {
         warn!("the clipboard lane is busy (slow network), dropped this clipboard update");
     }
+}
+
+/// 远程终端的一条请求
+fn terminal(r: TermRequest) -> ControllerMsg {
+    ControllerMsg::Terminal(Some(r))
 }
 
 /// 等待连接结果时与服务器的连接断了
@@ -836,6 +1139,7 @@ async fn connect_once(inner: &Arc<Inner>, report: &Report) -> Result<()> {
     *inner.live.lock().unwrap() = Some(Live {
         conn: sig.conn.clone(),
         endpoint: sig.endpoint.clone(),
+        punch: sig.punch.clone(),
         router,
         tx,
         pending: pending.clone(),

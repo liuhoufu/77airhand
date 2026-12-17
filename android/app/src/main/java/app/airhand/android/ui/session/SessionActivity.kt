@@ -7,10 +7,10 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.WindowManager
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -56,15 +56,28 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import app.airhand.android.AirhandApp
 import app.airhand.android.R
+import app.airhand.android.controller.Gamepads
+import app.airhand.android.controller.PadState
 import app.airhand.android.controller.RemoteSession
 import app.airhand.android.core.Code
 import app.airhand.android.core.DisplayInfo
+import app.airhand.android.core.ExtensionState
 import app.airhand.android.core.OsKind
+import app.airhand.android.ui.AirhandActivity
 import app.airhand.android.ui.Messages
 import app.airhand.android.ui.theme.AirhandTheme
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
+
+/** 由本机决定方向时给 Android 的请求；null 表示跟随对方画面。 */
+internal fun localOrientationRequest(autoRotate: Boolean, display: RemoteSession.VirtualDisplay?): Int? = when {
+    autoRotate -> ActivityInfo.SCREEN_ORIENTATION_SENSOR
+    // 虚拟屏跟随本机分辨率时保持当前方向，不能让对方的上一帧把手机转回去。
+    display != null && display.size.follow && display.state != "shared" -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
+    else -> null
+}
 
 /**
  * 远程画面（全屏）。手机上可以操作（[PhoneSession]），电视上只看画面（[TvSession]）。
@@ -72,17 +85,29 @@ import kotlinx.coroutines.launch
  * 会话本身在 [RemoteSession] 里（属于整个应用），这个界面只是显示它：旋转、弹出键盘都不会重建，
  * 切到后台时会话降到很低的帧率，回来时马上恢复。离开这个界面（确认断开）才结束会话。
  *
- * 横屏还是竖屏跟着对方的画面走，手机上可以在菜单里换（见 [ScreenOrientation]）；电视一直横着。
+ * 手机的方向由本机决定，或跟着对方的画面走（见 [ScreenOrientation]），菜单里可以换；电视一直横着。
  */
-class SessionActivity : ComponentActivity(), RemoteView.Host {
+class SessionActivity : AirhandActivity(), RemoteView.Host {
     private val app get() = AirhandApp.instance
     private var session: RemoteSession? = null
     private lateinit var view: RemoteView
     private val keyboardOpen = mutableStateOf(false)
     private val orientation = ScreenOrientation()
     private val landscape = mutableStateOf(true)
-    private var autoRotate = true
+    private var localOrientation: Int? = ActivityInfo.SCREEN_ORIENTATION_SENSOR
     private var manualLandscape: Boolean? = null
+
+    /** 这台设备接着的手柄：对方能接时插到对方电脑上（见 [Gamepads]） */
+    private var gamepads: Gamepads? = null
+
+    /** 界面在前台（手柄的输入只在这时候来） */
+    private val started = MutableStateFlow(false)
+
+    /**
+     * 窗口有焦点：通知栏、对话框、分屏时别的窗口拿走了焦点，手柄的按键、摇杆（包括正按着的那几个的松开）就不来了，
+     * 这时也不把手柄交给对方（交出去之前让对方放回原位，见 [Gamepads.active]）
+     */
+    private val focused = MutableStateFlow(false)
 
     override val keyboard = KeyboardController(
         swapCtrlCommand = { session?.let { it.os == OsKind.MAC && it.swapCtrlCommand.value } == true },
@@ -96,7 +121,7 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
             return
         }
         session = s
-        val tv = s.viewOnly || AirhandApp.isTv(this)
+        val tv = s.mode == RemoteSession.Mode.TV || AirhandApp.isTv(this)
         volumeControlStream = AudioManager.STREAM_MUSIC
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -108,25 +133,29 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
         view = RemoteView(this, this).apply {
-            interactive = !tv
-            if (tv) {
-                isFocusable = false
-                isFocusableInTouchMode = false
-                showCursor = false
-            }
+            interactive = !tv && !s.viewOnly
         }
         // 横竖屏：默认跟随手机重力感应自动旋转，也可在设置里关闭改为跟随对方画面方向，或菜单里手动切换；电视保持横屏
         if (AirhandApp.isTv(this)) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else if (s.extension != null) {
+            // 扩展屏由本机决定方向，不能再让上一帧视频或对方主屏把手机转回去。
+            lifecycleScope.launch {
+                s.extensionDisplay.filterNotNull().collect { display ->
+                    if (display.canRotate) manualLandscape = null
+                    applyOrientation()
+                }
+            }
         } else {
-            autoRotate = app.settings.value.autoRotate
-            landscape.value = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+            localOrientation = localOrientationRequest(app.settings.value.autoRotate, s.virtualDisplay.value)
             remoteSize(s.videoSize.value, s.displays.value, s.currentDisplay.value)?.let { (w, h) -> orientation.remote(w, h) }
             applyOrientation()
             lifecycleScope.launch {
-                app.settings.flow.collect { st ->
-                    if (autoRotate != st.autoRotate) {
-                        autoRotate = st.autoRotate
+                combine(app.settings.flow, s.virtualDisplay) { settings, display ->
+                    localOrientationRequest(settings.autoRotate, display)
+                }.collect { request ->
+                    if (localOrientation != request) {
+                        localOrientation = request
                         manualLandscape = null
                         applyOrientation()
                     }
@@ -135,7 +164,7 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
             lifecycleScope.launch {
                 combine(s.videoSize, s.displays, s.currentDisplay, ::remoteSize).filterNotNull().collect { (w, h) ->
                     orientation.remote(w, h)
-                    if (!autoRotate) applyOrientation()
+                    if (localOrientation == null) applyOrientation()
                 }
             }
         }
@@ -143,10 +172,11 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         lifecycleScope.launch {
             s.clipboardIn.collect { Toast.makeText(this@SessionActivity, R.string.clipboard_received, Toast.LENGTH_SHORT).show() }
         }
+        val pads = startGamepads(s)
         setContent {
             AirhandTheme(dark = true) {
                 if (tv) {
-                    TvSession(s, view, onExit = ::exit)
+                    TvSession(s, view, pads, onExit = ::exit)
                 } else {
                     PhoneSession(s, view, keyboard, keyboardOpen, landscape.value, onRotate = ::rotate, onExit = ::exit)
                 }
@@ -154,14 +184,63 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         }
     }
 
+    /**
+     * 手柄：会话连着、对方说了它能不能接、开关打开、界面在前台时拦下手柄的输入：对方能接就发给它，
+     * 接不了就在按下按钮时说一声为什么（每次对方的说法变了只说一次）。游戏让它震动时这里跟着震。
+     * 游戏按键里画面上的手柄也交给它（[onScreenPad]）：开关关着、对方没说它能不能接（旧版本）时按下也说一声
+     */
+    private fun startGamepads(s: RemoteSession): Gamepads {
+        val pads = Gamepads(this) { events, now -> s.gamepad(events, now) }
+        gamepads = pads
+        s.onRumble = pads::rumble
+        s.onReleaseAll = { runOnUiThread { pads.resync() } }
+        var told = false
+        pads.onRefused = {
+            val st = s.gamepadState.value
+            if (!told && st != null) {
+                told = true
+                val hint = Messages.gamepadHint(this, st, s.os, s.gamepadDetail.value)
+                Toast.makeText(this, getString(R.string.gamepad_refused, hint), Toast.LENGTH_LONG).show()
+            }
+        }
+        var screenTold = false
+        pads.onScreenIdle = {
+            val text = when {
+                s.phase.value != RemoteSession.Phase.Live -> null
+                !s.gamepadEnabled.value -> R.string.gamepad_screen_off
+                s.gamepadState.value == null -> R.string.gamepad_screen_unknown
+                else -> null
+            }
+            if (!screenTold && text != null) {
+                screenTold = true
+                Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+            }
+        }
+        lifecycleScope.launch {
+            combine(s.phase, s.gamepadState, s.gamepadEnabled, started, focused) { phase, st, on, fg, focus ->
+                Triple(phase == RemoteSession.Phase.Live && st != null && on && fg && focus, st, on)
+            }.collect { (active, st, _) ->
+                pads.refuse = st?.usable != true
+                pads.active = active
+                if (st == null) told = false
+                // 开关、对方的说法变了：画面上的手柄再发不出去时重新说
+                screenTold = false
+            }
+        }
+        lifecycleScope.launch { pads.pads.collect { s.localPads.value = it } }
+        return pads
+    }
+
     /** 对方画面的尺寸：收到的画面；还没收到时用对方当前显示器的尺寸 */
     private fun remoteSize(video: Pair<Int, Int>?, displays: List<DisplayInfo>, current: Int): Pair<Int, Int>? =
         video ?: displays.firstOrNull { it.index == current }?.let { it.width to it.height }
 
     private fun applyOrientation() {
-        val manual = manualLandscape
-        if (autoRotate && manual == null) {
-            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
+        val size = session?.extension
+        val manual = manualLandscape ?: size?.takeUnless { it.follow || it.width == it.height }?.landscape
+        val local = localOrientation
+        if (local != null && manual == null) {
+            requestedOrientation = local
             landscape.value = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
             return
         }
@@ -183,7 +262,14 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
 
     /** 菜单里的“切到竖屏 / 切到横屏”：手动切到另一个方向 */
     private fun rotate() {
-        if (autoRotate) {
+        val s = session
+        val display = s?.extensionDisplay?.value
+        if (s != null && display?.canRotate == true) {
+            s.followExtension(false)
+            s.orientExtension(!display.size.landscape)
+            return
+        }
+        if (localOrientation != null) {
             manualLandscape = !landscape.value
         } else {
             orientation.toggle()
@@ -200,11 +286,18 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
     override fun onStart() {
         super.onStart()
         session?.setBackground(false)
+        started.value = true
     }
 
     override fun onStop() {
         super.onStop()
         session?.setBackground(true)
+        started.value = false
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        focused.value = hasFocus
     }
 
     /**
@@ -215,6 +308,11 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
      */
     override fun onDestroy() {
         val s = session
+        gamepads?.release()
+        if (s != null && s.onRumble != null) {
+            s.onRumble = null
+            s.onReleaseAll = null
+        }
         if (s != null && isFinishing && !isChangingConfigurations && app.session.value === s) {
             android.util.Log.i("airhand", "the session screen went away (task removed), disconnecting")
             app.endSession(s)
@@ -231,8 +329,16 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
      */
     @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 手柄的按键先给手柄（对方能接时）：方向键不要变成键盘的方向键
+        if (gamepads?.key(event) == true) return true
         if (::view.isInitialized && session?.phase?.value == RemoteSession.Phase.Live && view.hardwareKey(event)) return true
         return super.dispatchKeyEvent(event)
+    }
+
+    /** 手柄的摇杆、扳机（对方能接时）；别的（鼠标、触控板）照常给画面 */
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (gamepads?.motion(ev) == true) return true
+        return super.dispatchGenericMotionEvent(ev)
     }
 
     override fun onSurface(surface: Surface?) {
@@ -250,6 +356,10 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
     override fun onToggleKeyboard() {
         keyboardOpen.value = !keyboardOpen.value
     }
+
+    override fun onScreenPad(state: PadState?, rumble: Boolean) {
+        gamepads?.screen(state, rumble)
+    }
 }
 
 /**
@@ -262,6 +372,7 @@ fun SessionStatus(session: RemoteSession, big: Boolean, onExit: () -> Unit): Boo
     val phase by session.phase.collectAsState()
     val video by session.videoSize.collectAsState()
     val name by session.hostName.collectAsState()
+    val extension = session.extensionDisplay.collectAsState().value?.state
     val who = name.ifBlank { Code.format(session.code) }
     LaunchedEffect(phase) { if (phase is RemoteSession.Phase.Closed) onExit() }
 
@@ -269,7 +380,20 @@ fun SessionStatus(session: RemoteSession, big: Boolean, onExit: () -> Unit): Boo
 
     val st: St? = when (val p = phase) {
         RemoteSession.Phase.Connecting -> St(true, ctx.getString(R.string.session_connecting, who), null, false, false, true)
-        RemoteSession.Phase.Live -> if (video == null) St(true, ctx.getString(R.string.session_waiting_video), null, false, false, false) else null
+        RemoteSession.Phase.Live -> when {
+            session.extension != null && extension != ExtensionState.ON -> {
+                val hint = when (extension) {
+                    null, ExtensionState.STARTING -> R.string.extension_starting
+                    ExtensionState.PRIVACY -> R.string.extension_privacy
+                    ExtensionState.UNAVAILABLE -> R.string.problem_extension_unavailable
+                    else -> R.string.extension_failed
+                }
+                val starting = hint == R.string.extension_starting
+                St(starting, ctx.getString(R.string.extension_mode), ctx.getString(hint), false, !starting, true)
+            }
+            video == null -> St(true, ctx.getString(R.string.session_waiting_video), null, false, false, false)
+            else -> null
+        }
         is RemoteSession.Phase.Reconnecting -> St(true, ctx.getString(R.string.session_reconnecting), Messages.problem(ctx, p.reason), false, false, true)
         is RemoteSession.Phase.WaitingHost -> St(true, ctx.getString(R.string.session_waiting_host, who), ctx.getString(R.string.session_waiting_host_detail), true, false, true)
         is RemoteSession.Phase.Ended -> St(false, ctx.getString(R.string.session_ended), Messages.problem(ctx, p.reason), true, true, true)

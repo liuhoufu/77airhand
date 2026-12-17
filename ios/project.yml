@@ -10,9 +10,9 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.4.1"
+    MARKETING_VERSION: "0.4.7"
     # 完整的版本号（带 -rc.N，MARKETING_VERSION 只能是 X.Y.Z）：检查更新时和发布比较。发布时 set-version.mjs 按 tag 改写
-    AIRHAND_VERSION: "0.4.1"
+    AIRHAND_VERSION: "0.4.7"
     CURRENT_PROJECT_VERSION: "1"
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Manual
@@ -49,6 +49,8 @@ targets:
       - sdk: VideoToolbox.framework
       - sdk: ReplayKit.framework
       - sdk: GameController.framework
+      # 手柄的震动：游戏让被控端的虚拟手柄震动时，这里接着的手柄跟着震（Gamepads.swift）
+      - sdk: CoreHaptics.framework
       - sdk: AudioToolbox.framework
     entitlements:
       path: Airhand/Airhand.entitlements

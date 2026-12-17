@@ -1,11 +1,10 @@
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
 
 // 产品版本与桌面客户端一致（client/src-tauri/tauri.conf.json）；发布时 CI 按 tag 改写（.github/scripts/set-version.mjs）
-val appVersion = "0.4.1"
+val appVersion = "0.4.7"
 
 /**
  * versionCode 由版本号算出：主版本 × 1000000 + 次版本 × 10000 + 修订号 × 100 + 后缀（rc.N → N，正式版 → 99）。
@@ -101,14 +100,14 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
     buildFeatures {
         compose = true
         buildConfig = true
     }
-    sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("rustJniLibs"))
+    // 应用内可以离线切换语言，即使从 App Bundle 安装也要带上完整的中英文资源。
+    bundle {
+        language { enableSplit = false }
+    }
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
@@ -134,6 +133,8 @@ android {
                 .withPropertyName("protocolFixture").withPathSensitivity(PathSensitivity.RELATIVE)
             test.inputs.files(fileTree("src/main/res") { include("values*/strings.xml") })
                 .withPropertyName("strings").withPathSensitivity(PathSensitivity.RELATIVE)
+            test.inputs.file("src/main/res/xml/locales_config.xml")
+                .withPropertyName("localesConfig").withPathSensitivity(PathSensitivity.RELATIVE)
         }
     }
 }
@@ -143,28 +144,38 @@ base {
 }
 
 // ───────────── Rust 核心：用 cargo-ndk 编译 ../native，输出到 build/rustJniLibs/<abi>/ ─────────────
-val cargoBuild by tasks.registering(Exec::class) {
+abstract class CargoNdk : Exec() {
+    @get:OutputDirectory abstract val jniLibs: DirectoryProperty
+}
+
+val cargoBuild = tasks.register<CargoNdk>("cargoBuild") {
     description = "Builds the Rust core (android/native) for $rustAbis with cargo-ndk"
     group = "build"
     val nativeDir = rootProject.file("native")
-    val outDir = layout.buildDirectory.dir("rustJniLibs").get().asFile
+    jniLibs.set(layout.buildDirectory.dir("rustJniLibs"))
     workingDir = nativeDir
     inputs.dir(nativeDir.resolve("src"))
     inputs.files(nativeDir.resolve("Cargo.toml"), nativeDir.resolve("Cargo.lock"))
     inputs.dir(rootProject.file("../crates"))
     inputs.property("abis", rustAbis)
-    outputs.dir(outDir)
+    val ndkDirectory = androidComponents.sdkComponents.ndkDirectory
+    inputs.property("ndkVersion", android.ndkVersion!!)
     doFirst {
-        environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
+        val ndkPath = ndkDirectory.get().asFile.absolutePath
+        environment("ANDROID_NDK_HOME", ndkPath)
         // CI 的运行环境预先把 ANDROID_NDK_ROOT 设成它自带的 NDK：不一致的话 cargo-ndk 会警告（它用的是 ANDROID_NDK_HOME）
-        environment("ANDROID_NDK_ROOT", android.ndkDirectory.absolutePath)
+        environment("ANDROID_NDK_ROOT", ndkPath)
     }
     val args = mutableListOf("cargo", "ndk")
     rustAbis.forEach { args += listOf("-t", it) }
-    args += listOf("--platform", "24", "-o", outDir.absolutePath, "build", "--release")
+    args += listOf("--platform", "24", "-o", jniLibs.get().asFile.absolutePath, "build", "--release")
     commandLine(args)
 }
-tasks.named("preBuild") { dependsOn(cargoBuild) }
+
+// debug 和 release 共用同一份 Rust 库；AGP 从生成任务推导依赖，不用挂到 preBuild。
+androidComponents.onVariants { variant ->
+    variant.sources.jniLibs?.addGeneratedSourceDirectory(cargoBuild, CargoNdk::jniLibs)
+}
 
 dependencies {
     implementation(libs.androidx.core.ktx)
